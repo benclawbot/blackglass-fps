@@ -4,8 +4,11 @@ import {buildWorld} from './world.js';
 import {createMovement} from './move.js';
 import {createEffects} from './effects.js';
 import * as Rules from './round.js';
+import {chapters,difficulties,loadProgress,grade,completeChapter,stepGoal} from './campaign.js';
 
 const by=x=>document.getElementById(x),canvas=by('view'),title=by('title'),copy=by('copy'),overlay=by('overlay'),hud=by('hud'),root=by('game');
+let store=null;try{store=window.localStorage;}catch{}
+const progress=loadProgress(store);
 const coarse=matchMedia('(pointer:coarse)').matches;
 if(coarse)by('help').textContent='Drag left to move · Drag right to look · Use Pulse and Recharge';
 if(matchMedia('(prefers-reduced-motion: reduce)').matches)by('motion').checked=false;
@@ -31,7 +34,7 @@ sc.add(sky);
 new HDRLoader().load('./env/industrial-sunset.hdr',map=>{
   map.mapping=T.EquirectangularReflectionMapping;
   sc.environment=map;sc.environmentIntensity=.45;
-  sc.background=map;sc.backgroundIntensity=.86;sc.backgroundRotation.y=1.3;
+  sc.background=map;sc.backgroundRotation.y=1.3;
   sky.visible=false;
 },undefined,()=>{});
 const hemi=new T.HemisphereLight(0xc6d9f3,0x5c4b40,1.52);sc.add(hemi);
@@ -59,6 +62,9 @@ for(const mesh of layers){
 }
 const collidable=[...panelBox.values()];let activeBoxes=solid.concat(collidable);
 const regather=()=>{activeBoxes=solid.concat(layers.filter(x=>!x.userData.open).map(x=>panelBox.get(x)));renderer.shadowMap.needsUpdate=true;};
+let stage=0,held=0,chapter=0,diff='field',shotCount=0,hitCount=0,mission=null,step=null;
+const stageItems=[],baseSpawn=world.spawn.clone();
+let restartRequested=false;
 const pads=new T.Group();const exit=new T.Mesh(new T.RingGeometry(2.2,2.38,48),new T.MeshBasicMaterial({color:0xf3bd7e,side:T.DoubleSide,transparent:true,opacity:.85}));
 exit.rotation.x=-Math.PI/2;exit.position.y=.04;pads.add(exit);pads.position.set(0,.02,28);sc.add(pads);pads.visible=false;
 function drone(i,x,z){
@@ -67,18 +73,92 @@ function drone(i,x,z){
   const lamp=new T.Mesh(new T.SphereGeometry(.117,12,8),new T.MeshStandardMaterial({color:0xe88d6f,emissive:0xff542f,emissiveIntensity:2}));lamp.position.z=.363;g.add(lamp);
   g.position.set(x,1.4,z);sc.add(g);const d={group:g,body,band,lamp,x,z,i,hp:3,phase:i*1.7,shot:2+i*.46};for(const ob of [body,band,lamp])ob.userData.drone=d;return d;
 }
-const drones=[[.6,-19],[-9,-12],[9,-7],[-3,3],[7,8],[-7,15]].map(([x,z],i)=>drone(i,x,z));
+const drones=Array.from({length:8},(_,i)=>drone(i,0,0));
 const blocks=()=>activeBoxes;
-const move=createMovement(T,{camera,canvas,solids:blocks,spawn:world.spawn,fire,reload});
+const move=createMovement(T,{camera,canvas,solids:blocks,spawn:()=>baseSpawn,fire,reload});
 move.setMotion?.(by('motion').checked);
 const coords=()=>move.feet||camera.position;
 const lastFeet=new T.Vector3();let footDistance=0;
 function notice(s){by('notice').textContent=s;statusTimer=2.8;}
+function picker(){
+  const select=by('chapter'),curr=select.value;
+  select.replaceChildren(...chapters.map((m,i)=>{
+    const o=document.createElement('option');o.value=String(i);o.disabled=i>progress.unlocked;
+    const best=progress.bests[i+':'+by('difficulty').value];o.textContent=m.title+(best?' · '+best.rank: i>progress.unlocked?' · Locked':'');return o;
+  }));
+  select.value=curr!==''&&Number(curr)<=progress.unlocked?curr:String(progress.unlocked);
+}
+function briefing(){
+  const sandbox=by('mode').value==='sandbox',id=Number(by('chapter').value)||0;
+  by('chapter-label').hidden=by('difficulty-label').hidden=sandbox;
+  if(!run&&!state.result){title.textContent='BLACKGLASS';copy.textContent=sandbox?'Explore five halls and open paths through the walls. No patrols or timer.':chapters[id].note;}
+}
+function targetMesh(pos,type){
+  const color=type==='recover'?0x8cbcc9:0xffb872;
+  const geometry=type==='recover'?new T.BoxGeometry(.33,.31,.27):new T.OctahedronGeometry(.30,0);
+  const mesh=new T.Mesh(geometry,new T.MeshStandardMaterial({color,emissive:color,emissiveIntensity:.7,metalness:.55,roughness:.28}));
+  mesh.position.set(pos[0],type==='recover'?.42:1.23,pos[1]);mesh.userData.objective=type;sc.add(mesh);stageItems.push(mesh);
+}
+function marker(p){return {x:p[0],z:p[1]};}
+function positions(){
+  const p=coords();
+  if(!step)return [marker(mission?.exit||[0,28])];
+  if(step.type==='hold')return [marker(step.at)];
+  if(step.type==='clear')return drones.filter(d=>d.group.visible).map(d=>d.group.position);
+  return stageItems.filter(m=>m.visible).map(m=>m.position);
+}
 function stats(){
   by('health').value=state.health;by('ammo').textContent=wait?'CHARGING':String(state.charge).padStart(2,'0')+' / 12';
   by('breaks').textContent=String(state.breaks).padStart(3,'0');
-  by('objective').textContent=state.mode==='sandbox'?'FREE BREAK · No active targets':state.remaining?state.remaining+' DRONES ACTIVE · Break panels to open routes':'CLEAR · Return to the amber extraction circle';
+  by('objective').textContent=state.mode==='sandbox'?'FREE BREAK · No active targets':stepGoal(step,step?.type==='clear'?drones.filter(d=>d.group.visible).length:stageItems.filter(m=>m.visible).length,held);
+  const p=coords(), current=state.mode==='sandbox'?[]:positions(), nearest=current.reduce((a,b)=>!a||Math.hypot(b.x-p.x,b.z-p.z)<Math.hypot(a.x-p.x,a.z-p.z)?b:a,null);
+  const heading=nearest?Math.atan2(nearest.x-p.x,-(nearest.z-p.z)):0;
+  const compass=['N','NE','E','SE','S','SW','W','NW'][Math.round((heading+2*Math.PI)/(Math.PI/4))%8];
+  by('navigation').textContent=nearest?compass+' · '+Math.round(Math.hypot(p.x-nearest.x,p.z-nearest.z))+' m to '+(!step?'extraction':step.type==='hold'?'uplink':step.type==='clear'?'nearest hostile':'nearest objective'):'';
   const s=Math.floor(state.elapsed);by('clock').textContent=String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0');
+}
+function prepareStage(i){
+  for(const m of stageItems.splice(0)){sc.remove(m);m.geometry.dispose();m.material.dispose();}
+  stage=i;held=0;step=mission?.steps?.[i]||null;
+  for(const d of drones)d.group.visible=false;
+  if(!step){
+    state.remaining=0;
+    if(mission){pads.position.set(mission.exit[0],.02,mission.exit[1]);exit.material.color.setHex(0xf3bd7e);pads.visible=true;notice('EXTRACTION OPEN');}
+    stats();return;
+  }
+  state.remaining=1;
+  if(step.type==='hold'){pads.position.set(step.at[0],.02,step.at[1]);exit.material.color.setHex(0x8db8d4);pads.visible=true;}
+  else pads.visible=false;
+  if(step.type==='recover'||step.type==='relay')for(const p of step.positions)targetMesh(p,step.type);
+  const spawns=step.type==='clear'||step.type==='hold'?step.positions:step.patrol||[];
+  for(let n=0;n<spawns.length;n++){
+    const d=drones[n];[d.x,d.z]=spawns[n];d.group.position.set(d.x,1.48,d.z);
+    d.chief=!!step.boss&&n===0;d.shield=d.chief;d.lamp.material.emissive.setHex(d.chief?0x588dcd:0xff542f);d.hp=difficulties[diff].health+(d.chief?6:0);d.shot=1.65+n*.35;
+    d.group.scale.setScalar(d.chief?1.65:1);d.group.visible=true;
+  }
+  if(i>0)notice('OBJECTIVE UPDATED');
+  stats();
+}
+function missionTick(dt,p){
+  if(!mission)return;
+  if(!step){
+    if(Math.hypot(p.x-mission.exit[0],p.z-mission.exit[1])<2.14)Rules.extract(state);
+  } else if(step.type==='clear'){
+    if(!drones.some(d=>d.group.visible))prepareStage(stage+1);
+  } else if(step.type==='hold'){
+    if(Math.hypot(p.x-step.at[0],p.z-step.at[1])<2.14){
+      held+=dt;if(held>=step.seconds)prepareStage(stage+1);
+    }
+  } else {
+    for(const item of stageItems){
+      if(!item.visible)continue;
+      item.rotation.y+=dt*.65;item.position.y=(step.type==='recover'?.42:1.23)+.07*Math.sin(timer*2+item.position.z);
+      if(step.type==='recover'&&Math.hypot(p.x-item.position.x,p.z-item.position.z)<1.08){
+        item.visible=false;fx.cue('pickup');notice('RECORDER SECURED');
+      }
+    }
+    if(stageItems.every(item=>!item.visible))prepareStage(stage+1);
+  }
 }
 function detach(mesh,normal,chain=false){
   if(mesh.userData.open)return;
@@ -95,8 +175,8 @@ function detach(mesh,normal,chain=false){
 function fire(){
   if(!run||cool>0||wait>0)return;
   if(!Rules.pulse(state)){reload();return;}
-  cool=.17;camera.updateMatrixWorld();cast.setFromCamera(lead,camera);cast.far=80;
-  const targets=layers.filter(x=>!x.userData.open);
+  shotCount++;cool=.17;camera.updateMatrixWorld();cast.setFromCamera(lead,camera);cast.far=80;
+  const targets=layers.filter(x=>!x.userData.open).concat(stageItems.filter(x=>x.visible&&x.userData.objective==='relay'));
   const p=coords();
   for(const d of drones)if(d.group.visible)targets.push(d.body,d.band,d.lamp);
   const match=cast.intersectObjects(targets,false)[0];
@@ -109,7 +189,11 @@ function fire(){
   fx.pulse(origin,end);if(match&&match.distance<=dist+.001){
     const normal=match.face?match.face.normal.clone().transformDirection(match.object.matrixWorld):up;
     const d=match.object.userData.drone;
-    if(d){fx.impact(match.point,normal,0xff9677);fx.cue('hit');if(--d.hp===0){d.group.visible=false;Rules.neutralize(state);pads.visible=!state.remaining;if(!state.remaining)notice('EXTRACTION OPEN');}}
+    if(d){
+      if(d.chief&&d.shield){fx.impact(match.point,normal,0x9cbcdf);notice('WARDEN SHIELDED · Wait for the amber core');}
+      else{hitCount++;fx.impact(match.point,normal,0xff9677);fx.cue('hit');if(--d.hp===0)d.group.visible=false;}
+    }
+    else if(match.object.userData.objective==='relay'){hitCount++;match.object.visible=false;fx.impact(match.point,normal,0xf5c184);fx.cue('pickup');notice('RELAY OFFLINE');}
     else{const m=match.object;fx.impact(match.point,normal,0xe8c5a3);if(Rules.fracture(m.userData))detach(m,normal);}
   }else if(solidHit)fx.impact(end,up,0xe8c5a3);
   stats();
@@ -117,22 +201,42 @@ function fire(){
 function reload(){if(!run||wait||state.charge===12)return;wait=.74;fx.cue('reload');stats();}
 function newRun(){
   state=Rules.newRound(by('mode').value);pending.length=0;timer=0;wait=cool=flash=0;panelsBroken=0;
+  chapter=Math.max(0,Math.min(progress.unlocked,Number(by('chapter').value)||0));diff=by('difficulty').value;
+  if(!Object.hasOwn(difficulties,diff))diff='field';
+  mission=state.mode==='sandbox'?null:chapters[chapter];shotCount=hitCount=0;
+  const light=[
+    [0xffc697,3.45,1.52,.86,0x8d7971],
+    [0xffddbe,2.45,1.7,.78,0x877f7a],
+    [0xffac72,4.1,1.28,.87,0x927369],
+    [0xa9bfe4,2.3,1.44,.56,0x637281],
+    [0xffb586,3.7,1.40,.80,0x967a71],
+    [0x9ab9ef,2.12,1.6,.52,0x626e87]
+  ][mission?chapter:0];
+  sun.color.setHex(light[0]);sun.intensity=light[1];hemi.intensity=light[2];sc.backgroundIntensity=light[3];sc.fog.color.setHex(light[4]);
+  const origin=mission?.start||[0,23];baseSpawn.set(origin[0],0,origin[1]);baseSpawn.yaw=origin[1]<0?Math.PI:0;
   for(const mesh of layers){mesh.userData.hp=mesh.userData.startHp;mesh.userData.open=false;mesh.visible=true;}
   for(const g of buildings.values()){g.broken=0;g.triggered=false;}
-  for(const d of drones){d.hp=3;d.shot=2+d.i*.46;d.group.visible=state.mode==='mission';}
-  pads.visible=false;fx.reset();move.reset();lastFeet.copy(coords());footDistance=0;regather();notice('');stats();
+  pads.visible=false;fx.reset();move.reset();lastFeet.copy(coords());footDistance=0;regather();notice('');prepareStage(0);
 }
 function stop(result=''){
   if(!run)return;run=false;move.stop();root.classList.remove('playing');overlay.hidden=false;
   title.textContent=result==='won'?'RANGE CLEAR':result==='lost'?'SIGNAL LOST':'PAUSED';
-  copy.textContent=result?state.breaks+' panels detached · '+Math.floor(state.elapsed)+' seconds in the district.':'The district stays as you left it.';
-  by('play').textContent=result?'Run again':'Resume test';
-  by('mode').disabled=!result;
+  if(result==='won'){
+    const mark=grade({seconds:state.elapsed,health:state.health,shots:shotCount,hits:hitCount,breaks:state.breaks},chapter,diff);
+    const saved=completeChapter(progress,chapter,diff,mark,store);picker();
+    copy.textContent=(chapter===chapters.length-1?'Campaign complete. ':'')+'Rank '+mark.rank+' · '+mark.score+' points · '+mark.seconds+' s · '+mark.accuracy+'% accuracy on objectives and drones.'+(saved?'':' Progress is available for this session only.');
+  }else copy.textContent=result==='lost'?'The signal went dark. Restart the chapter or lower the difficulty.':'The district stays as you left it.';
+  by('play').textContent=result?'Play selected chapter':'Resume';
+  by('next').hidden=!(result==='won'&&chapter+1<chapters.length);
+  by('restart').hidden=!!result;
+  by('mode').disabled=by('chapter').disabled=by('difficulty').disabled=!result;
   if(result){fx.cue(result==='won'?'win':'lose');setTimeout(()=>{if(!run)fx.setMuted?.(true);},750);}
   else fx.setMuted?.(true);
 }
 function start(){
-  if(!started||state.result){newRun();started=true;}
+  if(!started||state.result||restartRequested){newRun();started=true;restartRequested=false;}
+  by('mode').disabled=by('chapter').disabled=by('difficulty').disabled=false;
+  by('next').hidden=by('restart').hidden=true;
   fx.setMuted?.(!by('sound').checked);
   if(by('sound').checked)fx.unlock();
   overlay.hidden=true;hud.hidden=false;root.classList.add('playing');run=true;last=performance.now();move.start();
@@ -142,7 +246,9 @@ function enemies(dt){
   const p=coords();
   for(const d of drones){
     if(!d.group.visible)continue;
-    const a=timer*.61+d.phase;d.group.position.set(d.x+Math.sin(a)*.88,1.48+Math.sin(a*1.4)*.27,d.z+Math.cos(a)*1.1);
+    const a=timer*.61+d.phase;
+    if(d.chief){d.shield=(timer%3.8)<1.8;d.lamp.material.emissive.setHex(d.shield?0x588dcd:0xff542f);}
+    d.group.position.set(d.x+Math.sin(a)*.88,1.48+Math.sin(a*1.4)*.27,d.z+Math.cos(a)*1.1);
     tgt.set(p.x,1.46,p.z);d.group.lookAt(tgt);
     const distance=d.group.position.distanceTo(tgt);
     if(d.shot>0)d.shot-=dt;
@@ -150,8 +256,8 @@ function enemies(dt){
       canSee.origin.copy(d.group.position);canSee.direction.subVectors(tgt,d.group.position).normalize();
       let open=true;
       for(const b of activeBoxes){const q=canSee.intersectBox(b,hitPoint);if(q&&q.distanceTo(d.group.position)<distance-.3){open=false;break;}}
-      d.shot=1.8+(.29*d.i);
-      if(open){fx.pulse(d.group.position.clone(),tgt.clone());Rules.hurt(state,7);flash=.7;fx.cue('hurt');}
+      d.shot=difficulties[diff].gap+(.18*d.i);
+      if(open){fx.pulse(d.group.position.clone(),tgt.clone());Rules.hurt(state,difficulties[diff].damage+(d.chief?3:0));flash=.7;fx.cue('hurt');}
     }
   }
 }
@@ -163,12 +269,16 @@ function size(){
   renderer.setSize(Math.max(1,rect.width*scale),Math.max(1,rect.height*scale),false);
   camera.aspect=rect.width/Math.max(1,rect.height);camera.fov=camera.aspect<.9?71:64;camera.updateProjectionMatrix();
 }
-window.addEventListener('resize',size);size();newRun();renderer.shadowMap.autoUpdate=false;renderer.shadowMap.needsUpdate=true;
+window.addEventListener('resize',size);size();picker();briefing();newRun();renderer.shadowMap.autoUpdate=false;renderer.shadowMap.needsUpdate=true;
 by('play').disabled=false;by('play').textContent='Enter the district';by('play').onclick=start;by('pause').onclick=()=>stop();
 by('recharge').onclick=reload;by('fire').addEventListener('pointerdown',e=>{e.preventDefault();fire();});
 by('motion').onchange=e=>move.setMotion?.(e.target.checked);
 by('sound').onchange=e=>{fx.setMuted?.(!e.target.checked);if(e.target.checked)fx.unlock();};
-by('mode').onchange=()=>{started=false;by('play').textContent='Enter the district';};
+by('next').onclick=()=>{by('chapter').value=String(chapter+1);start();};
+by('restart').onclick=()=>{restartRequested=true;start();};
+by('mode').onchange=()=>{started=false;by('play').textContent='Enter the district';briefing();};
+by('chapter').onchange=()=>{started=false;briefing();};
+by('difficulty').onchange=()=>{started=false;picker();briefing();};
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&run)stop();});
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&run)stop();});
 canvas.addEventListener('webglcontextlost',e=>{e.preventDefault();renderer.setAnimationLoop(null);stop();showFallback(new Error('The graphics context was lost. Reload to try again.'));});
@@ -188,7 +298,7 @@ renderer.setAnimationLoop(ms=>{
     if(wait>0){wait=Math.max(0,wait-dt);if(!wait){Rules.recharge(state);stats();}}
     move.update(dt);enemies(dt);
     const p=coords();
-    footDistance+=p.distanceTo(lastFeet);lastFeet.copy(p);if(footDistance>.71){footDistance%=.71;fx.cue('step');}if(pads.visible&&Math.hypot(p.x-pads.position.x,p.z-pads.position.z)<2.15)Rules.extract(state);
+    footDistance+=p.distanceTo(lastFeet);lastFeet.copy(p);if(footDistance>.71){footDistance%=.71;fx.cue('step');}missionTick(dt,p);
     for(let i=pending.length-1;i>=0;i--)if(timer>=pending[i].at){detach(pending[i].piece,up,true);pending.splice(i,1);}
     if(statusTimer>0&&(statusTimer-=dt)<=0)by('notice').textContent='';
     if(Math.floor(timer*5)!==lastTick){stats();lastTick=Math.floor(timer*5);}

@@ -1,1 +1,1 @@
-{"name":"blackglass-fps","private":true,"type":"module","version":"1.0.0","scripts":{"test":"node --test tests/*.mjs"}}
+{"name":"blackglass-fps","private":true,"type":"module","version":"2.0.0","scripts":{"test":"node --test tests/*.mjs"}}
