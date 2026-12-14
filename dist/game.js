@@ -64,7 +64,7 @@ const collidable=[...panelBox.values()];let activeBoxes=solid.concat(collidable)
 const regather=()=>{activeBoxes=solid.concat(layers.filter(x=>!x.userData.open).map(x=>panelBox.get(x)));renderer.shadowMap.needsUpdate=true;};
 let stage=0,held=0,chapter=0,diff='field',shotCount=0,hitCount=0,mission=null,step=null;
 const stageItems=[],baseSpawn=world.spawn.clone();
-let restartRequested=false;
+let restartRequested=false,heldFire=null;
 const pads=new T.Group();const exit=new T.Mesh(new T.RingGeometry(2.2,2.38,48),new T.MeshBasicMaterial({color:0xf3bd7e,side:T.DoubleSide,transparent:true,opacity:.85}));
 exit.rotation.x=-Math.PI/2;exit.position.y=.04;pads.add(exit);pads.position.set(0,.02,28);sc.add(pads);pads.visible=false;
 function drone(i,x,z){
@@ -219,7 +219,7 @@ function newRun(){
   pads.visible=false;fx.reset();move.reset();lastFeet.copy(coords());footDistance=0;regather();notice('');prepareStage(0);
 }
 function stop(result=''){
-  if(!run)return;run=false;move.stop();root.classList.remove('playing');overlay.hidden=false;
+  if(!run)return;run=false;heldFire=null;move.stop();root.classList.remove('playing');overlay.hidden=false;
   title.textContent=result==='won'?'RANGE CLEAR':result==='lost'?'SIGNAL LOST':'PAUSED';
   if(result==='won'){
     const mark=grade({seconds:state.elapsed,health:state.health,shots:shotCount,hits:hitCount,breaks:state.breaks},chapter,diff);
@@ -271,7 +271,16 @@ function size(){
 }
 window.addEventListener('resize',size);size();picker();briefing();newRun();renderer.shadowMap.autoUpdate=false;renderer.shadowMap.needsUpdate=true;
 by('play').disabled=false;by('play').textContent='Enter the district';by('play').onclick=start;by('pause').onclick=()=>stop();
-by('recharge').onclick=reload;by('fire').addEventListener('pointerdown',e=>{e.preventDefault();fire();});
+by('recharge').onclick=reload;
+const fireKey=by('fire');
+fireKey.addEventListener('pointerdown',e=>{
+  if(!run||e.button!==0||heldFire!==null)return;
+  e.preventDefault();heldFire=e.pointerId;fireKey.setPointerCapture?.(e.pointerId);fire();
+});
+for(const name of ['pointerup','pointercancel','lostpointercapture'])fireKey.addEventListener(name,e=>{
+  if(heldFire===e.pointerId)heldFire=null;
+});
+fireKey.addEventListener('click',e=>{if(e.detail===0)fire();});
 by('motion').onchange=e=>move.setMotion?.(e.target.checked);
 by('sound').onchange=e=>{fx.setMuted?.(!e.target.checked);if(e.target.checked)fx.unlock();};
 by('next').onclick=()=>{by('chapter').value=String(chapter+1);start();};
@@ -296,6 +305,7 @@ renderer.setAnimationLoop(ms=>{
   if(run){
     timer+=dt;state.elapsed+=dt;cool=Math.max(0,cool-dt);
     if(wait>0){wait=Math.max(0,wait-dt);if(!wait){Rules.recharge(state);stats();}}
+    if(heldFire!==null)fire();
     move.update(dt);enemies(dt);
     const p=coords();
     footDistance+=p.distanceTo(lastFeet);lastFeet.copy(p);if(footDistance>.71){footDistance%=.71;fx.cue('step');}missionTick(dt,p);
