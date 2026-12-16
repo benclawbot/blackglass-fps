@@ -12,8 +12,46 @@ const progress=loadProgress(store);
 const coarse=matchMedia('(pointer:coarse)').matches;
 if(coarse)by('help').textContent='Drag left to move · Drag right to look · Use Pulse and Recharge';
 if(matchMedia('(prefers-reduced-motion: reduce)').matches)by('motion').checked=false;
-function showFallback(e){document.body.classList.add('fallback');by('play').textContent='WebGL 2 required';by('play').disabled=true;by('help').textContent=e?.message||'Try a WebGL 2 browser.';}
+function showFallback(e){
+  document.body.classList.add('fallback');
+  const play=by('play');
+  play.textContent='Retry';play.disabled=false;play.onclick=()=>location.reload();
+  by('help').textContent=e?.message||'Try a WebGL 2 browser.';
+}
+
+// Keep the renderer's clock attached, but leave a clean menu frame alone.
+function createDisplayBudget(initialScale){
+  let dirty=true, scale=initialScale, elapsed=0, frames=0, smoothWindows=0;
+  return {
+    get scale(){return scale;},
+    invalidate(){dirty=true;},
+    pause(){dirty=true;elapsed=frames=smoothWindows=0;},
+    needsFrame(active,hidden){return !hidden&&(active||dirty);},
+    painted(){dirty=false;},
+    sample(ms){
+      if(ms>=250){elapsed=frames=smoothWindows=0;return false;}
+      elapsed+=ms;frames++;
+      if(elapsed<=1600)return false;
+      const average=elapsed/frames, previous=scale;
+      elapsed=frames=0;
+      if(average>38){
+        scale=Math.max(.58,scale*.87);
+        smoothWindows=0;
+      }else if(average<28&&scale<initialScale){
+        // Wait for three stable windows before each upward step.
+        if(++smoothWindows===3){
+          scale=Math.min(initialScale,scale/.87);
+          if(initialScale-scale<1e-6)scale=initialScale;
+          smoothWindows=0;
+        }
+      }else smoothWindows=0;
+      return scale!==previous;
+    }
+  };
+}
+
 function boot(){
+const budget=createDisplayBudget(coarse?.92:1.12);
 const context=canvas.getContext('webgl2',{alpha:false,antialias:false,powerPreference:'default'});
 if(!context)return showFallback(new Error('The cover is shown because this browser could not start WebGL 2.'));
 const renderer=new T.WebGLRenderer({canvas,context,alpha:false});
@@ -35,7 +73,7 @@ new HDRLoader().load('./env/industrial-sunset.hdr',map=>{
   map.mapping=T.EquirectangularReflectionMapping;
   sc.environment=map;sc.environmentIntensity=.45;
   sc.background=map;sc.backgroundRotation.y=1.3;
-  sky.visible=false;
+  sky.visible=false;budget.invalidate();
 },undefined,()=>{});
 const hemi=new T.HemisphereLight(0xc6d9f3,0x5c4b40,1.52);sc.add(hemi);
 const sun=new T.DirectionalLight(0xffc697,3.45);sun.position.set(-32,20,-27);sun.castShadow=true;
@@ -219,7 +257,7 @@ function newRun(){
   pads.visible=false;fx.reset();move.reset();lastFeet.copy(coords());footDistance=0;regather();notice('');prepareStage(0);
 }
 function stop(result=''){
-  if(!run)return;run=false;heldFire=null;move.stop();root.classList.remove('playing');overlay.hidden=false;
+  if(!run)return;run=false;budget.pause();heldFire=null;move.stop();root.classList.remove('playing');overlay.hidden=false;
   title.textContent=result==='won'?'RANGE CLEAR':result==='lost'?'SIGNAL LOST':'PAUSED';
   if(result==='won'){
     const mark=grade({seconds:state.elapsed,health:state.health,shots:shotCount,hits:hitCount,breaks:state.breaks},chapter,diff);
@@ -262,10 +300,10 @@ function enemies(dt){
   }
 }
 let locked=false;document.addEventListener('pointerlockchange',()=>{const now=document.pointerLockElement===canvas;if(locked&&!now&&run)stop();locked=now;});
-let drawScale=coarse?.92:1.12,perfMs=0,perfCount=0;
 function size(){
+  budget.invalidate();
   const rect=canvas.getBoundingClientRect();
-  const max=Math.max(rect.width,rect.height,1),scale=Math.min(drawScale,1570/max);
+  const max=Math.max(rect.width,rect.height,1),scale=Math.min(budget.scale,1570/max);
   renderer.setSize(Math.max(1,rect.width*scale),Math.max(1,rect.height*scale),false);
   camera.aspect=rect.width/Math.max(1,rect.height);camera.fov=camera.aspect<.9?71:64;camera.updateProjectionMatrix();
 }
@@ -289,19 +327,13 @@ by('mode').onchange=()=>{started=false;by('play').textContent='Enter the distric
 by('chapter').onchange=()=>{started=false;briefing();};
 by('difficulty').onchange=()=>{started=false;picker();briefing();};
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&run)stop();});
-document.addEventListener('visibilitychange',()=>{if(document.hidden&&run)stop();});
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&run)stop();else if(!document.hidden)budget.invalidate();});
 canvas.addEventListener('webglcontextlost',e=>{e.preventDefault();renderer.setAnimationLoop(null);stop();showFallback(new Error('The graphics context was lost. Reload to try again.'));});
 let lastTick=-1;
 renderer.setAnimationLoop(ms=>{
   const frameMs=Math.max(1,ms-last),dt=Math.min(.043,frameMs*.001);last=ms;
-  if(document.hidden)return;
-  if(run&&frameMs<250){
-    perfMs+=frameMs;perfCount+=1;
-    if(perfMs>1600){
-      if(perfMs/perfCount>38&&drawScale>.58){drawScale=Math.max(.58,drawScale*.87);size();}
-      perfMs=perfCount=0;
-    }
-  }
+  if(!budget.needsFrame(run,document.hidden))return;
+  if(run&&budget.sample(frameMs))size();
   if(run){
     timer+=dt;state.elapsed+=dt;cool=Math.max(0,cool-dt);
     if(wait>0){wait=Math.max(0,wait-dt);if(!wait){Rules.recharge(state);stats();}}
@@ -318,7 +350,7 @@ renderer.setAnimationLoop(ms=>{
   kit.visible=run;
   kit.position.z=-.56+cool*.18;
   kit.position.y=-.25-(wait>0?.17*Math.sin(wait/.74*Math.PI):0)+(by('motion').checked?Math.sin(timer*2.1)*.005:0);
-  sky.position.copy(camera.position);renderer.render(sc,camera);
+  sky.position.copy(camera.position);renderer.render(sc,camera);budget.painted();
 });
 }
 try{boot();}catch(e){console.error(e);showFallback(e);}
